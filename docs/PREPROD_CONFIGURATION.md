@@ -18,14 +18,20 @@ update channel).
 
 - Separate DB `workout_backend_preprod`
 - `force_ssl: [rewrite_on: [:x_forwarded_proto]]` (ngrok terminates TLS, forwards plain HTTP)
-- `SECRET_KEY_BASE`, `PHX_HOST`, `NGROK_URL` read from env vars at **compile time**
-  (baked into the release when `mix release` is run — see below)
+- `PHX_HOST`, `NGROK_URL`, `LLM_PROVIDER` read from env vars at **compile time**
+  (baked into the release when `mix release` is run, so they must not be secret)
+- `SECRET_KEY_BASE` and every API key are read at **boot** in `config/runtime.exs`,
+  never at compile time (HAP-168)
 - AI/LLM provider config: defaults to Ollama unless `LLM_PROVIDER` env var is set
 
-### 2. Secrets — `.env.local` + `.env.preprod` (repo root, gitignored)
+### 2. Secrets — macOS Keychain; settings — `.env.local` + `.env.preprod`
 
-`.env.local` holds shared secrets (API keys, `SECRET_KEY_BASE`).
-`.env.preprod` holds preprod-specific overrides, sourced *after* `.env.local`:
+Secrets live in the Keychain. See **[SECRETS.md](SECRETS.md)** for the commands, the
+launchd wiring and the `SECRETS_SCOPE=preprod` overrides.
+
+`.env.local` and `.env.preprod` (repo root, gitignored, mode `600`) hold **non-secret**
+settings only (template: `.env.example`). `.env.preprod` holds preprod-specific
+overrides and is sourced *after* `.env.local`:
 
 ```bash
 export PORT="4001"
@@ -33,16 +39,17 @@ export PHX_HOST="workoutcoach.ngrok.app"
 export NGROK_URL="https://workoutcoach.ngrok.app"
 ```
 
-`PORT` is the only one read at **runtime** (via `config/runtime.exs`). Everything
-else is baked into the release at build time.
+Of these, only `PORT` is read at **runtime** (via `config/runtime.exs`). The rest
+are baked into the release at build time.
 
 ### 3. Database
 
 ```bash
 source .env.local && source .env.preprod
 cd workout_backend
-MIX_ENV=preprod mix ecto.create
-MIX_ENV=preprod mix ecto.migrate
+export MIX_ENV=preprod SECRETS_SCOPE=preprod
+../devops/scripts/secrets.sh exec mix ecto.create
+../devops/scripts/secrets.sh exec mix ecto.migrate
 ```
 
 ### 4. HTTPS ingress — reserved ngrok domain
@@ -70,11 +77,11 @@ which `apiClient.ts` and `hyperviewFetch.tsx` attach to every request
 automatically. CLI smoke tests must pass `-H "X-Beta-Key: ..."` manually
 (see `PREPROD_SMOKE_TESTS.md`).
 
-**Source of truth & rotation:** the value lives in `BETA_GATE_KEY` in
-`.env.preprod` (repo root, gitignored). To rotate:
+**Source of truth & rotation:** the value lives in the Keychain as `BETA_GATE_KEY`
+(see [SECRETS.md](SECRETS.md)). To rotate:
 
-1. Generate a new value and update `BETA_GATE_KEY` in `.env.preprod`.
-2. From the workspace root, run `python3 devops/scripts/render_ngrok_policy.py --env-file .env.preprod`. This atomically generates the ignored policy with mode `0600`; missing or invalid keys leave the existing policy untouched.
+1. Generate a new value (`openssl rand -hex 24`) and store it: `devops/scripts/secrets.sh set BETA_GATE_KEY`.
+2. From the workspace root, run `devops/scripts/secrets.sh exec python3 devops/scripts/render_ngrok_policy.py`. This atomically generates the ignored policy with mode `0600`; missing or invalid keys leave the existing policy untouched.
 3. Set `EXPO_PUBLIC_BETA_GATE_KEY` to the same value in the Expo project’s **preview** EAS environment (use sensitive visibility). The `beta` build profile selects this environment. For local Metro, set it in the ignored `workout_frontend/.env.local` and restart Metro. Never put the value in `eas.json`.
 4. Reload the ngrok agent:
    ```bash
@@ -94,13 +101,12 @@ automatically. CLI smoke tests must pass `-H "X-Beta-Key: ..."` manually
 endpoint is **open** (with a warning logged) — so it must always be set in
 preprod.
 
-`MCP_ADMIN_TOKEN` is read via `System.get_env` at **request time**, so it's
-set directly in `~/Library/LaunchAgents/com.hapteo.workoutbackend.preprod.plist`
-(`EnvironmentVariables`), not via `.env.preprod` (which only applies to
-manually-sourced shell sessions, not the launchd-managed release).
+`MCP_ADMIN_TOKEN` is read via `System.get_env` at **request time**. The launchd
+agent gets it from the Keychain through `secrets.sh`. Preprod uses its own value,
+stored as `MCP_ADMIN_TOKEN@preprod`.
 
-To rotate: generate a new value (`openssl rand -hex 24`), update the token in
-the plist's `EnvironmentVariables`, then:
+To rotate: generate a new value (`openssl rand -hex 24`), store it with
+`SECRETS_SCOPE=preprod devops/scripts/secrets.sh set MCP_ADMIN_TOKEN`, then:
 
 ```bash
 launchctl unload ~/Library/LaunchAgents/com.hapteo.workoutbackend.preprod.plist
@@ -112,13 +118,14 @@ launchctl load   ~/Library/LaunchAgents/com.hapteo.workoutbackend.preprod.plist
 `GRADIUM_API_KEY`, `GRADIUM_TTS_VOICE_FR`, and `GRADIUM_TTS_VOICE_EN` (same
 API key as `gradium_stt`/STT) are read via `System.get_env` in
 `config/runtime.exs` at **boot time**, not baked into the release at build
-time — so, like `MCP_ADMIN_TOKEN`, they must be set directly in the plist's
-`EnvironmentVariables`, not via `.env.preprod`. If unset, cue/coach-chat TTS
-silently fails per-request (logged as a warning; the client falls back to
-device speech) rather than breaking the release.
+time. The API key comes from the Keychain (via `secrets.sh`). The voice ids
+are not secret and stay in the plist's `EnvironmentVariables`. If unset,
+cue/coach-chat TTS silently fails per-request (logged as a warning; the client
+falls back to device speech) rather than breaking the release.
 
-To rotate or add a voice: update the plist's `EnvironmentVariables`, then
-reload the agent as above (or run `devops/scripts/deploy_preprod.sh`, which
+To rotate the key: `devops/scripts/secrets.sh set GRADIUM_API_KEY`. To add a
+voice: update the plist's `EnvironmentVariables`. Either way, reload the agent
+as above (or run `devops/scripts/deploy_preprod.sh`, which
 reloads it as its last step regardless of whether the release itself
 changed).
 
@@ -130,20 +137,20 @@ Build and restart (after any code change):
 devops/scripts/deploy_preprod.sh
 ```
 
-This automates: sourcing `.env.local`/`.env.preprod`, `mix assets.deploy`,
+This automates: the secret-hygiene checks from [SECRETS.md](SECRETS.md),
+sourcing `.env.local`/`.env.preprod`, `mix assets.deploy`,
 `mix release --overwrite`, and reloading the `workoutbackend.preprod`
-launchd agent so it picks up the new release binary. It does not manage
-plist-only secrets (see "MCP admin token" / "Gradium TTS" above) — edit
-those in the plist directly, then the script's reload step (or a manual
-`launchctl unload`/`load`) picks them up.
+launchd agent so it picks up the new release binary and the current
+Keychain values.
 
 Equivalent manual steps, if you need to run a piece in isolation:
 
 ```bash
 source .env.local && source .env.preprod
 cd workout_backend
-MIX_ENV=preprod mix assets.deploy
-MIX_ENV=preprod mix release --overwrite
+export MIX_ENV=preprod SECRETS_SCOPE=preprod
+../devops/scripts/secrets.sh exec mix assets.deploy
+../devops/scripts/secrets.sh exec mix release --overwrite
 launchctl unload ~/Library/LaunchAgents/com.hapteo.workoutbackend.preprod.plist
 launchctl load   ~/Library/LaunchAgents/com.hapteo.workoutbackend.preprod.plist
 ```
@@ -152,8 +159,9 @@ Two launchd agents (in `~/Library/LaunchAgents/`, not committed — created manu
 see plist contents below):
 
 - **`com.hapteo.workoutbackend.preprod.plist`**
-  Runs `workout_backend/_build/preprod/rel/workout_backend/bin/workout_backend start`,
-  `RunAtLoad` + `KeepAlive`, only `PORT=4001` passed at runtime.
+  Runs `/bin/bash devops/scripts/secrets.sh exec workout_backend/_build/preprod/rel/workout_backend/bin/workout_backend start`
+  (exact XML in [SECRETS.md](SECRETS.md)), `RunAtLoad` + `KeepAlive`.
+  `EnvironmentVariables`: `PORT=4001`, `SECRETS_SCOPE=preprod`, the Gradium voice ids (no secrets).
   Logs: `workout_backend/log/preprod.log`, `preprod.err.log`.
 
 - **`com.hapteo.ngrok.preprod.plist`**
@@ -184,9 +192,10 @@ eas update --channel beta --message "..." --environment preview
 ```bash
 source .env.local && source .env.preprod
 cd workout_backend
-MIX_ENV=preprod mix run priv/repo/seeds.exs
+export MIX_ENV=preprod SECRETS_SCOPE=preprod
+../devops/scripts/secrets.sh exec mix run priv/repo/seeds.exs
 # Admin login for /admin pages (not part of the base seeds):
-MIX_ENV=preprod mix run -e "WorkoutBackend.Seeds.Prescribers.seed!()"
+../devops/scripts/secrets.sh exec mix run -e "WorkoutBackend.Seeds.Prescribers.seed!()"
 ```
 
 - Test users: `*@beta.test` (PIN login, see `priv/repo/seeds/02_users.exs`)
